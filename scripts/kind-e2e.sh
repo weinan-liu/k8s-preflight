@@ -53,7 +53,12 @@ kubectl -n "${NS}" create secret tls k8s-preflight-tls \
 
 sed "s|caBundle: \"\"|caBundle: \"${CA_BUNDLE}\"|g" deploy/k8s/webhook.yaml > "${TMPDIR}/webhook-rendered.yaml"
 kubectl apply -f "${TMPDIR}/webhook-rendered.yaml"
-kubectl -n "${NS}" rollout status deployment/k8s-preflight --timeout=90s
+if ! kubectl -n "${NS}" rollout status deployment/k8s-preflight --timeout=90s; then
+  echo "=== DIAGNOSTICS: POD DESCRIBE & LOGS ==="
+  kubectl -n "${NS}" describe pod -l app.kubernetes.io/name=k8s-preflight || true
+  kubectl -n "${NS}" logs -l app.kubernetes.io/name=k8s-preflight --all-containers || true
+  exit 1
+fi
 
 echo "=== 4. Test 1: Real API Server MUST REJECT bad-vanilla-deployment.yaml ==="
 set +e
