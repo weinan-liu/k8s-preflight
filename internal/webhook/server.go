@@ -143,6 +143,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, decision := h.evaluate(review.Request)
+	isDryRun := review.Request.DryRun != nil && *review.Request.DryRun
+	if isDryRun {
+		decision = "dry_run_" + decision
+	}
 	elapsed := time.Since(start).Seconds()
 	kind := review.Request.Kind.Kind
 	if kind == "" {
@@ -155,6 +159,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"kind", kind,
 		"namespace", review.Request.Namespace,
 		"name", review.Request.Name,
+		"dry_run", isDryRun,
 		"decision", decision,
 		"warnings", len(resp.Warnings),
 		"duration_ms", float64(time.Since(start).Microseconds())/1000.0,

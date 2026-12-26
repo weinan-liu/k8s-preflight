@@ -217,6 +217,53 @@ spec:
 	}
 }
 
+func TestScanBytes_AllowsSATokenOptOutAnnotation(t *testing.T) {
+	manifest := []byte(`
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: custom-operator
+  namespace: ops
+  annotations:
+    k8s-preflight.dev/allow-sa-token: "true"
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: ghcr.io/example/operator:1.0.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+`)
+	sum, err := ScanBytes("operator.yaml", manifest)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sum.Errors != 0 || sum.Warnings != 0 {
+		t.Fatalf("expected 0 findings with allow-sa-token annotation, got: %+v", sum.Findings)
+	}
+}
+
 func BenchmarkScanBytes_GoodWorkload(b *testing.B) {
 	manifest := []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api","namespace":"prod"},"spec":{"template":{"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"api","image":"ghcr.io/example/api:1.2.0","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"memory":"512Mi"}},"readinessProbe":{"httpGet":{"path":"/readyz","port":8080}},"livenessProbe":{"httpGet":{"path":"/healthz","port":8080}}}]}}}}`)
 	b.ReportAllocs()

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -244,6 +245,97 @@ func TestCertReloader_HotSwapsCertificateWithoutRestart(t *testing.T) {
 	}
 	if metrics.certReloads.Load() != 2 {
 		t.Fatalf("expected 2 cert reload metrics, got %d", metrics.certReloads.Load())
+	}
+}
+
+func TestCertReloader_LiveTLSServerRotatesLeafCert(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+
+	writeSelfSigned(t, certPath, keyPath, 101)
+	reloader, err := NewCertReloader(certPath, keyPath, NewMetrics(), silentLogger())
+	if err != nil {
+		t.Fatalf("init reloader: %v", err)
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: reloader.GetCertificate,
+	})
+	if err != nil {
+		t.Fatalf("tls listen: %v", err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	url := "https://" + ln.Addr().String()
+	client := &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp1, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("first TLS request failed: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if len(resp1.TLS.PeerCertificates) == 0 || resp1.TLS.PeerCertificates[0].SerialNumber.Int64() != 101 {
+		t.Fatalf("expected initial TLS peer serial 101, got %v", resp1.TLS.PeerCertificates[0].SerialNumber)
+	}
+
+	// Rotate certificate on disk and reload without restarting the TLS listener
+	future := time.Now().Add(2 * time.Second)
+	writeSelfSigned(t, certPath, keyPath, 202)
+	_ = os.Chtimes(certPath, future, future)
+	_ = os.Chtimes(keyPath, future, future)
+	if err := reloader.reload(false); err != nil {
+		t.Fatalf("cert reload failed: %v", err)
+	}
+
+	resp2, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("second TLS request after rotation failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if len(resp2.TLS.PeerCertificates) == 0 || resp2.TLS.PeerCertificates[0].SerialNumber.Int64() != 202 {
+		t.Fatalf("expected rotated TLS peer serial 202, got %v", resp2.TLS.PeerCertificates[0].SerialNumber)
+	}
+}
+
+func TestWebhook_DryRunIsolatedInMetrics(t *testing.T) {
+	metrics := NewMetrics()
+	h := NewHandler(Config{Logger: silentLogger(), Metrics: metrics})
+	dryRun := true
+	rev := AdmissionReview{
+		APIVersion: "admission.k8s.io/v1",
+		Kind:       "AdmissionReview",
+		Request: &AdmissionRequest{
+			UID:       "u-dry",
+			Namespace: "app",
+			Name:      "bad-pod",
+			Kind:      GroupVersionKind{Kind: "Pod"},
+			Operation: "CREATE",
+			DryRun:    &dryRun,
+			Object:    json.RawMessage(badPodJSON),
+		},
+	}
+	payload, _ := json.Marshal(rev)
+	rr, out := postReview(t, h, payload)
+	if rr.Code != http.StatusOK || out.Response.Allowed {
+		t.Fatalf("expected dry-run bad pod to be denied in response, got code=%d resp=%+v", rr.Code, out.Response)
+	}
+	var buf bytes.Buffer
+	metrics.WritePrometheus(&buf)
+	if !strings.Contains(buf.String(), `k8s_preflight_admission_requests_total{decision="dry_run_deny",kind="Pod"} 1`) {
+		t.Fatalf("expected dry_run_deny metric label, got:\n%s", buf.String())
 	}
 }
 

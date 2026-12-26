@@ -293,7 +293,8 @@ func evaluateManifest(filename string, m *manifest, sum *Summary) {
 		sum.WorkloadsScanned++
 
 		// SEC005: automountServiceAccountToken should be explicitly false unless API access is required
-		if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
+		allowSAToken := m.Metadata.Annotations["k8s-preflight.dev/allow-sa-token"] == "true"
+		if !allowSAToken && (ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken) {
 			addFindings(sum, []Finding{{
 				RuleID:    "SEC005",
 				Severity:  SeverityWarn,
@@ -303,7 +304,7 @@ func evaluateManifest(filename string, m *manifest, sum *Summary) {
 				Workload:  resName,
 				Container: "pod-spec",
 				Message:   "ServiceAccount token is auto-mounted into the Pod by default",
-				Hint:      "Set spec.automountServiceAccountToken: false unless the workload explicitly calls the Kubernetes API.",
+				Hint:      "Set spec.automountServiceAccountToken: false (or annotate k8s-preflight.dev/allow-sa-token: \"true\" for controllers that call the K8s API).",
 			}})
 		}
 
