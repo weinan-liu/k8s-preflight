@@ -1,22 +1,28 @@
-# Runs on default vanilla k3s / Kind, but fails OpenShift/MicroShift restricted-v2 SCC
-# and lacks production reliability guardrails.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: demo-api
-  namespace: sre-lab
+  name: legacy-api
+  namespace: default
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
-      app: demo-api
+      app: legacy-api
   template:
     metadata:
       labels:
-        app: demo-api
+        app: legacy-api
     spec:
       containers:
         - name: api
           image: nginx:latest
-          ports:
-            - containerPort: 80
+          securityContext:
+            privileged: true
+          env:
+            - name: PAYMENT_API_KEY
+              value: "sk_live_hardcoded_secret_do_not_commit"
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: legacy-db-secret
+                  key: password

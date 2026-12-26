@@ -1,20 +1,21 @@
-# Hardened for OpenShift / MicroShift restricted-v2 SCC, Kubernetes PSA restricted,
-# and predictable production rollouts.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: demo-api
-  namespace: sre-lab
+  name: payment-api
+  namespace: default
+  labels:
+    app: payment-api
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
-      app: demo-api
+      app: payment-api
   template:
     metadata:
       labels:
-        app: demo-api
+        app: payment-api
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -26,6 +27,7 @@ spec:
             - containerPort: 8080
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           resources:
@@ -38,11 +40,9 @@ spec:
             httpGet:
               path: /
               port: 8080
-            initialDelaySeconds: 3
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 10

@@ -2,34 +2,59 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
 
 jobs:
-  test-and-verify:
+  unit-bench-fuzz:
+    name: Unit, Race, Benchmark & Fuzz
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version: "1.22"
 
-      - name: Run unit tests with race detector
-        run: go test -race -v ./...
-
-      - name: Build CLI
-        run: go build -o bin/k8s-preflight ./cmd/k8s-preflight
-
-      - name: Verify compliant manifest passes
-        run: ./bin/k8s-preflight --strict examples/good-openshift-ready.yaml
-
-      - name: Verify non-compliant manifest fails gate
+      - name: Vet & race-checked unit tests
         run: |
-          if ./bin/k8s-preflight examples/bad-vanilla-deployment.yaml; then
-            echo "Expected bad-vanilla-deployment.yaml to fail preflight gate"
-            exit 1
-          fi
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Benchmarks (latency & allocations)
+        run: go test -run='^$' -bench=. -benchmem ./...
+
+      - name: Fuzz tests (parser & admission handler)
+        run: |
+          go test -run='^$' -fuzz=FuzzScanBytes -fuzztime=5s ./internal/checker
+          go test -run='^$' -fuzz=FuzzWebhookHandler -fuzztime=5s ./internal/webhook
+
+      - name: Dogfood CLI on compliant manifests, own webhook deployment & SARIF export
+        run: |
+          go build -o bin/k8s-preflight ./cmd/k8s-preflight
+          ./bin/k8s-preflight scan --strict examples/good-openshift-ready.yaml
+          ./bin/k8s-preflight scan --strict deploy/k8s/webhook.yaml
+          set +e
+          ./bin/k8s-preflight scan --format sarif examples/bad-vanilla-deployment.yaml examples/bad-secret-only.yaml > /tmp/results.sarif
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -q '"version": "2.1.0"' /tmp/results.sarif
+
+  kind-e2e:
+    name: Real Kubernetes (kind) Admission & CEL E2E
+    runs-on: ubuntu-latest
+    needs: unit-bench-fuzz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create real Kubernetes v1.31 kind cluster
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: k8s-preflight-e2e
+          node_image: kindest/node:v1.31.2
+
+      - name: Run live Admission Webhook + CEL e2e verification
+        run: |
+          chmod +x scripts/kind-e2e.sh
+          ./scripts/kind-e2e.sh

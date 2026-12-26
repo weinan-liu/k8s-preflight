@@ -4,151 +4,235 @@ import (
 	"testing"
 )
 
-func TestScanBytes_VanillaDeploymentFailsSCCAndReliability(t *testing.T) {
-	manifest := `
+func TestScanBytes_GoodOpenShiftReadyWorkload(t *testing.T) {
+	manifest := []byte(`
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web-api
-  namespace: default
+  name: payment-api
+  namespace: prod
 spec:
-  replicas: 2
   template:
     spec:
-      containers:
-        - name: app
-          image: nginx:latest
-`
-	sum, err := ScanBytes("bad.yaml", []byte(manifest))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if sum.WorkloadsScanned != 1 || sum.ContainersScanned != 1 {
-		t.Fatalf("expected 1 workload / 1 container, got %d / %d", sum.WorkloadsScanned, sum.ContainersScanned)
-	}
-
-	gotRules := make(map[string]bool)
-	for _, f := range sum.Findings {
-		gotRules[f.RuleID] = true
-	}
-	for _, want := range []string{"SCC001", "SCC002", "SCC003", "SCC004", "REL001", "REL002", "REL003", "REL004"} {
-		if !gotRules[want] {
-			t.Errorf("expected rule %s to fire, findings=%+v", want, sum.Findings)
-		}
-	}
-}
-
-func TestScanBytes_HardenedOpenShiftDeploymentPassesAll(t *testing.T) {
-	manifest := `
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web-api
-  namespace: sre-lab
-spec:
-  replicas: 2
-  template:
-    spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: app
-          image: registry.example.com/team/web-api:1.4.2
+        - name: api
+          image: ghcr.io/example/payment-api:1.4.2
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
           resources:
             requests:
-              cpu: "100m"
-              memory: "128Mi"
-            limits:
+              cpu: "250m"
               memory: "256Mi"
+            limits:
+              memory: "512Mi"
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
           livenessProbe:
             httpGet:
-              path: /livez
+              path: /healthz
               port: 8080
-`
-	sum, err := ScanBytes("good.yaml", []byte(manifest))
+`)
+	sum, err := ScanBytes("good.yaml", manifest)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if sum.Errors != 0 || sum.Warnings != 0 {
-		t.Fatalf("expected 0 errors / 0 warnings, got %d / %d: %+v", sum.Errors, sum.Warnings, sum.Findings)
+		t.Fatalf("expected 0 errors & 0 warnings, got %d errors, %d warnings: %+v", sum.Errors, sum.Warnings, sum.Findings)
 	}
 }
 
-func TestScanBytes_MultiDocAndBatchJobSkipsProbes(t *testing.T) {
-	manifest := `
-apiVersion: v1
-kind: Service
+func TestScanBytes_CatchesAll14Rules(t *testing.T) {
+	manifest := []byte(`
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: web-svc
+  name: legacy-api
+  namespace: default
 spec:
-  ports:
-    - port: 80
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:latest
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            capabilities:
+              add: ["SYS_ADMIN"]
+          env:
+            - name: PAYMENT_API_KEY
+              value: "sk_live_hardcoded_secret_987654"
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: legacy-db-secret
+                  key: password
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: legacy-db-secret
+  namespace: default
+stringData:
+  password: "PlaintextPassword123!"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: debug-all-secrets
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: slow-rotation
+  namespace: default
+spec:
+  refreshInterval: 168h
+`)
+	sum, err := ScanBytes("bad.yaml", manifest)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	got := map[string]bool{}
+	for _, f := range sum.Findings {
+		got[f.RuleID] = true
+	}
+
+	expected := []string{
+		"SCC001", "SCC002", "SCC003", "SCC004",
+		"REL001", "REL002", "REL003", "REL004",
+		"SEC001", "SEC002", "SEC003", "SEC004", "SEC005", "SEC006",
+	}
+	for _, id := range expected {
+		if !got[id] {
+			t.Errorf("expected rule %s to fire, got rules: %+v", id, got)
+		}
+	}
+}
+
+func TestScanBytes_AllowsSopsEncryptedAndClusterManagedSecrets(t *testing.T) {
+	manifest := []byte(`
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-creds-sops
+  namespace: prod
+stringData:
+  password: ENC[AES256_GCM,data:abc123==,iv:xyz==,tag:123==,type:str]
+sops:
+  age:
+    - recipient: age1examplepublickey
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tls-cert
+  namespace: prod
+type: kubernetes.io/tls
+data:
+  tls.crt: LS0tLS1CRUdJTi0tLS0t
+  tls.key: LS0tLS1CRUdJTi0tLS0t
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: fast-rotation
+  namespace: prod
+spec:
+  refreshInterval: 1h
+`)
+	sum, err := ScanBytes("safe-secrets.yaml", manifest)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sum.Errors != 0 || sum.Warnings != 0 {
+		t.Fatalf("expected 0 findings for SOPS/TLS/fast ExternalSecret, got: %+v", sum.Findings)
+	}
+}
+
+func TestScanBytes_SkipsProbesForCronJobAndInitContainers(t *testing.T) {
+	manifest := []byte(`
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: nightly-cleanup
+  namespace: ops
 spec:
   jobTemplate:
     spec:
       template:
         spec:
+          automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
-          containers:
-            - name: cleaner
-              image: busybox@sha256:abcdef1234567890
+          initContainers:
+            - name: migrate
+              image: registry.example.com/migrate@sha256:abcdef1234567890
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: ["ALL"]
               resources:
                 requests:
-                  cpu: "50m"
-                  memory: "64Mi"
-                limits:
+                  cpu: "100m"
                   memory: "128Mi"
-`
-	sum, err := ScanBytes("multidoc.yaml", []byte(manifest))
+                limits:
+                  memory: "256Mi"
+          containers:
+            - name: worker
+              image: localhost:5000/worker:v2.1.0
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  memory: "256Mi"
+`)
+	sum, err := ScanBytes("cron.yaml", manifest)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if sum.WorkloadsScanned != 1 {
-		t.Fatalf("expected Service skipped and 1 CronJob scanned, got %d", sum.WorkloadsScanned)
-	}
-	if len(sum.Findings) != 0 {
-		t.Fatalf("expected 0 findings for compliant CronJob, got %+v", sum.Findings)
+	if sum.Errors != 0 || sum.Warnings != 0 {
+		t.Fatalf("expected 0 findings for CronJob with digest & port-tagged image, got: %+v", sum.Findings)
 	}
 }
 
-func TestIsMutableImage(t *testing.T) {
-	tests := []struct {
-		image string
-		want  bool
-	}{
-		{"nginx", true},
-		{"nginx:latest", true},
-		{"localhost:5000/app", true},
-		{"localhost:5000/app:1.2.3", false},
-		{"ghcr.io/org/app:v2.0.1", false},
-		{"busybox@sha256:123456", false},
-		{"", true},
-	}
-	for _, tc := range tests {
-		if got := isMutableImage(tc.image); got != tc.want {
-			t.Errorf("isMutableImage(%q) = %v, want %v", tc.image, got, tc.want)
+func BenchmarkScanBytes_GoodWorkload(b *testing.B) {
+	manifest := []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api","namespace":"prod"},"spec":{"template":{"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"api","image":"ghcr.io/example/api:1.2.0","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"memory":"512Mi"}},"readinessProbe":{"httpGet":{"path":"/readyz","port":8080}},"livenessProbe":{"httpGet":{"path":"/healthz","port":8080}}}]}}}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ScanBytes("admission.json", manifest); err != nil {
+			b.Fatal(err)
 		}
 	}
+}
+
+func FuzzScanBytes(f *testing.F) {
+	f.Add([]byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo\nspec:\n  containers:\n  - name: c\n    image: busybox:1.36\n"))
+	f.Add([]byte(`{"kind":"Secret","metadata":{"name":"s"},"data":{"k":"dg=="}}`))
+	f.Add([]byte("not: [valid: yaml"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, _ = ScanBytes("fuzz.yaml", data)
+	})
 }

@@ -1,0 +1,66 @@
+# Native Kubernetes 1.30+ CEL ValidatingAdmissionPolicy counterpart.
+# Runs in-process inside kube-apiserver with zero network hop and zero webhook SPOF.
+# See docs/adr/001-webhook-vs-cel-and-failure-modes.md for when to use CEL vs External Webhook.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: k8s-preflight-core-cel
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+  validations:
+    - expression: >
+        object.spec.template.spec.containers.all(c,
+          (has(object.spec.template.spec.securityContext) &&
+           has(object.spec.template.spec.securityContext.runAsNonRoot) &&
+           object.spec.template.spec.securityContext.runAsNonRoot == true) ||
+          (has(c.securityContext) &&
+           has(c.securityContext.runAsNonRoot) &&
+           c.securityContext.runAsNonRoot == true)
+        )
+      message: "[SCC001/CEL] Every container must enforce runAsNonRoot: true (OpenShift restricted-v2 / PSA restricted)."
+    - expression: >
+        object.spec.template.spec.containers.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) &&
+          c.securityContext.allowPrivilegeEscalation == false &&
+          (!has(c.securityContext.privileged) || c.securityContext.privileged == false)
+        )
+      message: "[SCC003/CEL] Containers must set allowPrivilegeEscalation: false and must not be privileged."
+    - expression: >
+        object.spec.template.spec.containers.all(c,
+          has(c.resources) &&
+          has(c.resources.requests) &&
+          'cpu' in c.resources.requests &&
+          'memory' in c.resources.requests &&
+          has(c.resources.limits) &&
+          'memory' in c.resources.limits
+        )
+      message: "[REL001/CEL] Containers must define cpu/memory requests and memory limit to avoid BestEffort OOMKills."
+    - expression: >
+        has(object.spec.template.spec.automountServiceAccountToken) &&
+        object.spec.template.spec.automountServiceAccountToken == false
+      message: "[SEC005/CEL] Set spec.template.spec.automountServiceAccountToken: false unless Kubernetes API access is required."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: k8s-preflight-core-cel-binding
+spec:
+  policyName: k8s-preflight-core-cel
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - k8s-preflight-system
