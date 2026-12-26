@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build CLI
+        run: go build -o bin/k8s-preflight ./cmd/k8s-preflight
+
+      - name: Verify compliant manifest passes
+        run: ./bin/k8s-preflight --strict examples/good-openshift-ready.yaml
+
+      - name: Verify non-compliant manifest fails gate
+        run: |
+          if ./bin/k8s-preflight examples/bad-vanilla-deployment.yaml; then
+            echo "Expected bad-vanilla-deployment.yaml to fail preflight gate"
+            exit 1
+          fi

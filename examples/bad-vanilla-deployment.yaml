@@ -1,0 +1,22 @@
+# Runs on default vanilla k3s / Kind, but fails OpenShift/MicroShift restricted-v2 SCC
+# and lacks production reliability guardrails.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-api
+  namespace: sre-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-api
+  template:
+    metadata:
+      labels:
+        app: demo-api
+    spec:
+      containers:
+        - name: api
+          image: nginx:latest
+          ports:
+            - containerPort: 80
